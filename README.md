@@ -20,4 +20,4 @@ npm run dev
 npm run build
 ```
 
-Activities are stored in the application's local storage and repeat as a daily plan. Completion is tracked per day. Activity start reminders use a desktop notification and a short chime while the app is running.
+Activities are stored in the application's local storage and repeat as a daily plan. Completion is tracked per day. Activity starts trigger a desktop notification while the app is running. When a Work activity starts, a repeating alarm and blocking prompt continue until the user selects **Stop alarm & start work**.

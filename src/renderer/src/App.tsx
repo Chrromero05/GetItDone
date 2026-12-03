@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Check,
@@ -7,8 +7,10 @@ import {
   Clock3,
   Coffee,
   Ellipsis,
+  BellRing,
   Plus,
   Sparkles,
+  Square,
   Sunrise,
   Trash2
 } from 'lucide-react'
@@ -49,35 +51,23 @@ function clockLabel(date: Date): string {
   return new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' }).format(date)
 }
 
-function playChime() {
-  const AudioContextConstructor = window.AudioContext
-  if (!AudioContextConstructor) return
-  const context = new AudioContextConstructor()
-  void context.resume().then(() => {
-    const oscillator = context.createOscillator()
-    const gain = context.createGain()
-    oscillator.type = 'sine'
-    oscillator.frequency.setValueAtTime(660, context.currentTime)
-    oscillator.frequency.setValueAtTime(880, context.currentTime + 0.14)
-    gain.gain.setValueAtTime(0.0001, context.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.16, context.currentTime + 0.025)
-    gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.7)
-    oscillator.connect(gain)
-    gain.connect(context.destination)
-    oscillator.onended = () => void context.close()
-    oscillator.start()
-    oscillator.stop(context.currentTime + 0.72)
-  }).catch((error: unknown) => {
-    console.error('Unable to play the activity reminder sound.', error)
-    void context.close()
-  })
-}
-
 export default function App() {
   const [activities, setActivities] = useState<Activity[]>(loadActivities)
   const [now, setNow] = useState(() => new Date())
   const [dialogActivity, setDialogActivity] = useState<Activity | null | undefined>(undefined)
   const [menuId, setMenuId] = useState<string | null>(null)
+  const [activeWorkAlarm, setActiveWorkAlarm] = useState<Activity | null>(null)
+  const [alarmError, setAlarmError] = useState('')
+  const alarmAudioRef = useRef<AudioContext | null>(null)
+
+  useEffect(() => () => {
+    const context = alarmAudioRef.current
+    if (context && context.state !== 'closed') {
+      void context.close().catch((error: unknown) => {
+        console.error('Unable to stop the work activity alarm.', error)
+      })
+    }
+  }, [])
 
   useEffect(() => {
     saveActivities(activities)
@@ -95,6 +85,64 @@ export default function App() {
   const current = activityAtTime(sortedActivities, now)
   const next = getNextActivity(sortedActivities, now)
 
+  const stopWorkAlarm = useCallback(() => {
+    const context = alarmAudioRef.current
+    alarmAudioRef.current = null
+    setActiveWorkAlarm(null)
+    if (context && context.state !== 'closed') {
+      void context.close().catch((error: unknown) => {
+        console.error('Unable to stop the work activity alarm.', error)
+      })
+    }
+  }, [])
+
+  const startWorkAlarm = useCallback(async (activity: Activity) => {
+    if (!window.AudioContext) {
+      throw new Error('Audio playback is not supported on this device.')
+    }
+
+    const context = new window.AudioContext()
+    try {
+      await context.resume()
+      if (context.state !== 'running') {
+        throw new Error('Audio playback could not be started.')
+      }
+
+      const sampleRate = context.sampleRate
+      const buffer = context.createBuffer(1, Math.floor(sampleRate * 1.1), sampleRate)
+      const samples = buffer.getChannelData(0)
+      const pulses = [
+        [0, 0.12],
+        [0.2, 0.32],
+        [0.55, 0.67],
+        [0.75, 0.87]
+      ]
+
+      for (let index = 0; index < samples.length; index += 1) {
+        const time = index / sampleRate
+        const pulse = pulses.find(([start, end]) => time >= start && time < end)
+        if (!pulse) continue
+
+        const [start, end] = pulse
+        const edge = Math.min(time - start, end - time, 0.01)
+        const envelope = Math.max(0, edge / 0.01) * 0.2
+        samples[index] = Math.sin(2 * Math.PI * 880 * time) * envelope
+      }
+
+      const source = context.createBufferSource()
+      source.buffer = buffer
+      source.loop = true
+      source.connect(context.destination)
+      source.start()
+      alarmAudioRef.current = context
+      setAlarmError('')
+      setActiveWorkAlarm(activity)
+    } catch (error) {
+      await context.close()
+      throw error
+    }
+  }, [])
+
   useEffect(() => {
     const justStarted = sortedActivities.find(
       (activity) => activity.start === `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
@@ -109,9 +157,14 @@ export default function App() {
       'Time for your next activity',
       `${justStarted.name} · ${durationLabel(justStarted.start, justStarted.end)} · ${formatTime(justStarted.start)} – ${formatTime(justStarted.end)}`
     )
-    playChime()
+    if (justStarted.type === 'Work') {
+      void startWorkAlarm(justStarted).catch((error: unknown) => {
+        console.error('Unable to start the work activity alarm.', error)
+        setAlarmError('The work alarm could not play audio. Check your device sound settings.')
+      })
+    }
     saveSentReminders([...sent, key].slice(-100))
-  }, [now, sortedActivities])
+  }, [now, sortedActivities, startWorkAlarm])
 
   const closeDialog = useCallback(() => setDialogActivity(undefined), [])
 
@@ -339,6 +392,33 @@ export default function App() {
 
       {dialogActivity !== undefined && (
         <ActivityDialog activity={dialogActivity ?? undefined} onClose={closeDialog} onSave={saveActivity} />
+      )}
+      {activeWorkAlarm && (
+        <div className="alarm-overlay">
+          <section
+            className="work-alarm-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="work-alarm-title"
+            aria-describedby="work-alarm-description"
+          >
+            <div className="alarm-icon"><BellRing size={22} /></div>
+            <p className="eyebrow">TIME TO FOCUS</p>
+            <h2 id="work-alarm-title">{activeWorkAlarm.name}</h2>
+            <p id="work-alarm-description">
+              Your work block has started. The alarm will keep sounding until you stop it and get started.
+            </p>
+            <button className="alarm-stop-button" autoFocus onClick={stopWorkAlarm}>
+              <Square size={15} fill="currentColor" /> Stop alarm &amp; start work
+            </button>
+          </section>
+        </div>
+      )}
+      {alarmError && (
+        <div className="alarm-error" role="alert">
+          <span>{alarmError}</span>
+          <button onClick={() => setAlarmError('')}>Dismiss</button>
+        </div>
       )}
     </div>
   )
